@@ -1,4 +1,4 @@
-"""遥测册、隔离廊、链路窗。"""
+"""遥测册、隔离廊、链路窗、负载板。"""
 
 from __future__ import annotations
 
@@ -35,3 +35,12 @@ def quarantine(
 def link_board(request: Request, principal: Principal = Depends(get_principal)) -> dict:
     del principal
     return {"rows": request.app.state.store.list_link_board()}
+
+
+@router.get("/load-board")
+def load_board(request: Request, principal: Principal = Depends(get_principal)) -> dict:
+    """负载阈值面：读数越阈如实显示，齐套灯与熔断闩锁同源。"""
+    del principal
+    board = request.app.state.pipeline.governor.snapshot()
+    board["events"] = request.app.state.store.list_load_events(limit=10)
+    return board

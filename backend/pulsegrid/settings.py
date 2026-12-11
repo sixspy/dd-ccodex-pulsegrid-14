@@ -28,6 +28,14 @@ def _read_secret(path: Path, env_key: str) -> bytes:
     return generated
 
 
+def _as_int(name: str, default: int, floor: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return max(floor, int(raw))
+    except ValueError:
+        return default
+
+
 @dataclass(frozen=True)
 class Settings:
     root: Path
@@ -36,6 +44,8 @@ class Settings:
     hmac_secret: bytes
     token_ttl: int
     demo: bool
+    decode_redline: int
+    load_window_seconds: int
 
 
 def load_settings() -> Settings:
@@ -43,11 +53,7 @@ def load_settings() -> Settings:
     fixture_dir = Path(os.environ.get("PULSEGRID_FIXTURES", str(ROOT / "fixtures")))
     hmac_path = Path(os.environ.get("PULSEGRID_HMAC_PATH", str(ROOT / "data" / "hmac.secret")))
     env_key = os.environ.get("PULSEGRID_HMAC_KEY", "").strip()
-    ttl_raw = os.environ.get("PULSEGRID_TOKEN_TTL", "43200").strip()
-    try:
-        ttl = max(300, int(ttl_raw))
-    except ValueError:
-        ttl = 43200
+    ttl = _as_int("PULSEGRID_TOKEN_TTL", 43200, 300)
     return Settings(
         root=ROOT,
         db_path=db_path,
@@ -55,4 +61,6 @@ def load_settings() -> Settings:
         hmac_secret=_read_secret(hmac_path, env_key),
         token_ttl=ttl,
         demo=_as_bool("PULSEGRID_DEMO", "1"),
+        decode_redline=_as_int("PULSEGRID_DECODE_REDLINE", 256, 1),
+        load_window_seconds=_as_int("PULSEGRID_LOAD_WINDOW", 10, 1),
     )

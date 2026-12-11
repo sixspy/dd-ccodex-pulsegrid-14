@@ -1,8 +1,9 @@
-"""字节流：间隔树、入箱、预览、入册。"""
+"""字节流：间隔树、入箱、预览、入册。越阈批次熔断拒流，回 429。"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from pulsegrid.http.deps import get_principal
@@ -44,9 +45,9 @@ def preview(body: PreviewBody, request: Request, principal: Principal = Depends(
 
 
 @router.post("/ingest")
-def ingest(body: IngestBody, request: Request, principal: Principal = Depends(get_principal)) -> dict:
+def ingest(body: IngestBody, request: Request, principal: Principal = Depends(get_principal)):
     try:
-        return request.app.state.pipeline.ingest(
+        result = request.app.state.pipeline.ingest(
             badge=principal.badge,
             batch_no=body.batch_no.strip(),
             hex_body=body.hex_body,
@@ -54,3 +55,6 @@ def ingest(body: IngestBody, request: Request, principal: Principal = Depends(ge
         )
     except HexSyntax as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+    if result.get("rejected"):
+        return JSONResponse(status_code=429, content=result)
+    return result

@@ -1,6 +1,8 @@
-"""分阶段管道：入箱 → 校验 → 遥测册或隔离廊。链路帧只拨计数。"""
+"""分阶段管道：入箱 → 校验 → 遥测册或隔离廊。链路帧只拨计数。越阈即熔断拒流。"""
 
 from __future__ import annotations
+
+import threading
 
 from pulsegrid.asdu.cot_book import cot_fits
 from pulsegrid.asdu.decode import AsduView, decode_asdu
@@ -9,6 +11,7 @@ from pulsegrid.asdu.type_catalog import TypeCatalog
 from pulsegrid.link.apci import parse_apci
 from pulsegrid.link.seq_window import PeerSlot
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
+from pulsegrid.pipeline.load_governor import LoadGovernor
 from pulsegrid.pipeline.reasons import explain
 from pulsegrid.pipeline.verdict import FrameVerdict
 from pulsegrid.store.sqlite_store import SqliteStore
@@ -31,10 +34,13 @@ def _blend_limit(point: Point, type_id: int, numeric: float | None, quality: str
 
 
 class Dispatcher:
-    def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog):
+    def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog, governor: LoadGovernor):
         self.store = store
         self.yard = yard
         self.catalog = catalog
+        self.governor = governor
+        # 闸门锁：载荷判定与落账写路串行，两路越阈洪峰并发也只许一路过闸。
+        self._gate = threading.Lock()
 
     def preview(self, hex_body: str, note: str, badge: str) -> dict:
         slices = self._slices(hex_body)
@@ -44,53 +50,86 @@ class Dispatcher:
 
     def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
         slices = self._slices(hex_body)
+        with self._gate:
+            decision = self.governor.admit(len(slices), batch_no)
+            if not decision.ok:
+                return self._reject(batch_no, len(slices), decision)
+            with self.store.transaction():
+                result = self._book(badge, batch_no, hex_body, note, slices)
+                self.store.save_governor_state(self.governor.state_row())
+            return result
+
+    def _reject(self, batch_no: str, frames: int, decision) -> dict:
+        """甲路径落账：只记闸口账与熔断事件，报文本体全数丢弃不留副本。"""
         with self.store.transaction():
-            slots = self._load_slots()
-            verdicts = self._walk(slices, slots, badge, note)
-            inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
-            ledger_rows = 0
-            quarantine_rows = 0
-            for item in verdicts:
-                if item.disposition == "ledger":
-                    for obj in item.objects:
-                        self.store.insert_telemetry(
-                            {
-                                "inbox_id": inbox_id,
-                                "batch_no": batch_no,
-                                "frame_index": item.index,
-                                "type_id": item.type_id,
-                                "type_name": item.type_name,
-                                "cot": item.cot,
-                                "cot_name": item.cot_name,
-                                "common_addr": item.common_addr,
-                                "ioa": obj["ioa"],
-                                "value_text": obj["value_text"],
-                                "quality": obj["quality"],
-                                "time_tag": obj["time_tag"],
-                                "ns": item.ns if item.ns is not None else 0,
-                                "nr": item.nr if item.nr is not None else 0,
-                                "bay_code": obj.get("bay_code") or item.bay_code,
-                            }
-                        )
-                        ledger_rows += 1
-                elif item.disposition == "quarantine":
-                    self.store.insert_quarantine(
+            self.store.save_governor_state(self.governor.state_row())
+            if decision.tripped_now:
+                snap = self.governor.snapshot()
+                self.store.insert_load_event(
+                    {
+                        "event": "TRIP",
+                        "batch_no": batch_no,
+                        "offered": frames,
+                        "window_decoded": snap["window_decoded"],
+                        "redline": snap["redline"],
+                    }
+                )
+        return {
+            "rejected": True,
+            "reason_code": decision.reason,
+            "detail": explain(decision.reason, decision.detail),
+            "batch_no": batch_no,
+            "dropped_frames": frames,
+            "board": self.governor.snapshot(),
+        }
+
+    def _book(self, badge: str, batch_no: str, hex_body: str, note: str, slices) -> dict:
+        slots = self._load_slots()
+        verdicts = self._walk(slices, slots, badge, note)
+        inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
+        ledger_rows = 0
+        quarantine_rows = 0
+        for item in verdicts:
+            if item.disposition == "ledger":
+                for obj in item.objects:
+                    self.store.insert_telemetry(
                         {
                             "inbox_id": inbox_id,
                             "batch_no": batch_no,
                             "frame_index": item.index,
-                            "reason_code": item.reason_code,
-                            "reason_text": item.reason_text,
-                            "hex_slice": item.hex_slice,
                             "type_id": item.type_id,
+                            "type_name": item.type_name,
+                            "cot": item.cot,
+                            "cot_name": item.cot_name,
                             "common_addr": item.common_addr,
-                            "ioa": item.ioa,
+                            "ioa": obj["ioa"],
+                            "value_text": obj["value_text"],
+                            "quality": obj["quality"],
+                            "time_tag": obj["time_tag"],
+                            "ns": item.ns if item.ns is not None else 0,
+                            "nr": item.nr if item.nr is not None else 0,
+                            "bay_code": obj.get("bay_code") or item.bay_code,
                         }
                     )
-                    quarantine_rows += 1
-            for slot in slots.values():
-                if slot.dirty:
-                    self.store.save_link(slot.to_row())
+                    ledger_rows += 1
+            elif item.disposition == "quarantine":
+                self.store.insert_quarantine(
+                    {
+                        "inbox_id": inbox_id,
+                        "batch_no": batch_no,
+                        "frame_index": item.index,
+                        "reason_code": item.reason_code,
+                        "reason_text": item.reason_text,
+                        "hex_slice": item.hex_slice,
+                        "type_id": item.type_id,
+                        "common_addr": item.common_addr,
+                        "ioa": item.ioa,
+                    }
+                )
+                quarantine_rows += 1
+        for slot in slots.values():
+            if slot.dirty:
+                self.store.save_link(slot.to_row())
         return {
             "inbox_id": inbox_id,
             "batch_no": batch_no,

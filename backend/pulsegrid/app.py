@@ -14,6 +14,7 @@ from pulsegrid.http.routes_gate import router as gate_router
 from pulsegrid.http.routes_ledger import router as ledger_router
 from pulsegrid.http.routes_stream import router as stream_router
 from pulsegrid.pipeline.dispatch import Dispatcher
+from pulsegrid.pipeline.load_governor import LoadGovernor
 from pulsegrid.pipeline.samples import demo_batches
 from pulsegrid.security.hmac_session import HmacSessionIssuer
 from pulsegrid.settings import load_settings
@@ -44,7 +45,8 @@ def create_app() -> FastAPI:
     store.seed_reference(duties, TypeCatalog.builtin().rows(), yard.peer_rows())
     catalog = TypeCatalog.from_rows(store.list_types())
     issuer = HmacSessionIssuer(settings.hmac_secret, settings.token_ttl)
-    pipeline = Dispatcher(store, yard, catalog)
+    governor = LoadGovernor(store, settings.decode_redline, settings.load_window_seconds)
+    pipeline = Dispatcher(store, yard, catalog, governor)
     if settings.demo and store.count_inbox() == 0:
         for batch in demo_batches():
             pipeline.ingest(badge="grid01", **batch)

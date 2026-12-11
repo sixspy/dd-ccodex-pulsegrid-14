@@ -19,6 +19,7 @@ createApp({
     const telemetry = ref([]);
     const quarantine = ref([]);
     const links = ref([]);
+    const board = ref(null);
     const frames = ref([]);
     const batchNo = ref("");
     const hexBody = ref("");
@@ -44,6 +45,19 @@ createApp({
       return telemetry.value.filter((row) => row.bay_code === bay);
     });
     const visibleQuarantine = computed(() => quarantine.value);
+    const lampOn = computed(() => Boolean(board.value && board.value.suite_ok));
+    const lampText = computed(() => {
+      if (!board.value) return "齐套灯·…";
+      return lampOn.value ? "齐套灯·亮" : "齐套灯·熄·越阈拒流";
+    });
+    const meterPct = computed(() => {
+      if (!board.value || !board.value.high) return 0;
+      return Math.min(100, Math.round((board.value.value / board.value.high) * 100));
+    });
+    const meterOver = computed(() => {
+      if (!board.value) return false;
+      return board.value.tripped || board.value.value > board.value.high;
+    });
     const linkHint = computed(() => {
       const found = selectedBay.value;
       if (!found) return "未选间隔时，启动帧记到链路广播";
@@ -74,18 +88,20 @@ createApp({
     }
 
     async function refresh() {
-      const [yard, box, tel, quar, board] = await Promise.all([
+      const [yard, box, tel, quar, links2, load] = await Promise.all([
         api("/api/stream/yard"),
         api("/api/stream/inbox"),
         api("/api/ledger/telemetry"),
         api("/api/ledger/quarantine"),
         api("/api/ledger/link-board"),
+        api("/api/ledger/load-board"),
       ]);
       stations.value = yard.stations || [];
       inbox.value = box.rows || [];
       telemetry.value = tel.rows || [];
       quarantine.value = quar.rows || [];
-      links.value = board.rows || [];
+      links.value = links2.rows || [];
+      board.value = load;
     }
 
     async function enter() {
@@ -159,6 +175,7 @@ createApp({
         await refresh();
       } catch (err) {
         error.value = err.message || "入册失败";
+        try { await refresh(); } catch (ignored) { /* 保持现板读数 */ }
       } finally {
         busy.value = false;
       }
@@ -197,6 +214,7 @@ createApp({
       badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
       batchNo, hexBody, note, selected, clock, error, busy, signedIn,
       visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      board, lampOn, lampText, meterPct, meterOver,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
     };
   },
@@ -218,6 +236,7 @@ createApp({
           <span>{{ me.display }} · {{ me.shift_name }} · {{ me.bay_scope }} · {{ clock }}</span>
         </div>
         <div class="pills">
+          <span class="pill" :class="lampOn ? 'lamp-on' : 'lamp-off'">{{ lampText }}</span>
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
           <span class="pill">链路 {{ links.length }}</span>
@@ -314,6 +333,32 @@ createApp({
               </tr>
             </tbody>
           </table>
+        </div>
+        <div class="dock-col">
+          <h2>负载板</h2>
+          <div v-if="board" class="loadboard">
+            <div class="rowline">
+              <span class="pill" :class="lampOn ? 'lamp-on' : 'lamp-off'">{{ lampText }}</span>
+              <span :class="board.tripped ? 'bad' : 'ok'">{{ board.state }}</span>
+            </div>
+            <div class="meter"><div class="meter-fill" :class="{over: meterOver}" :style="{width: meterPct + '%'}"></div></div>
+            <table>
+              <tbody>
+                <tr><td>口径</td><td>{{ board.path_label }}（拍板单选）</td></tr>
+                <tr><td>本窗到达</td><td :class="meterOver ? 'bad' : ''">{{ board.value }} / 红线 {{ board.high }} · {{ board.window_seconds }}s</td></tr>
+                <tr><td>本窗译码</td><td>{{ board.window_decoded }}</td></tr>
+                <tr><td>累计译码</td><td>{{ board.decoded_total }} / 到达 {{ board.offered_total }}</td></tr>
+                <tr><td>已拒批次</td><td :class="board.rejected_batches ? 'bad' : ''">{{ board.rejected_batches }}</td></tr>
+                <tr><td>已弃帧数</td><td :class="board.dropped_frames ? 'bad' : ''">{{ board.dropped_frames }}</td></tr>
+                <tr v-if="board.tripped"><td>熔断时刻</td><td class="bad">{{ board.tripped_at }} · {{ board.trip_batch }}</td></tr>
+              </tbody>
+            </table>
+            <div class="muted">越阈批次全数丢弃，不落箱不留副本，遥测册停止净增。</div>
+            <div v-for="ev in (board.events || [])" :key="ev.id" class="tree-point">
+              {{ ev.recorded_at }} · {{ ev.event }} · {{ ev.batch_no }} · 到{{ ev.offered }}帧/红线{{ ev.redline }}
+            </div>
+          </div>
+          <div v-else class="empty">负载板读数待取。</div>
         </div>
       </section>
     </div>

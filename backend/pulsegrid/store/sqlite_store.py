@@ -1,4 +1,4 @@
-"""本地文件库。表：duty_ops、apdu_inbox、telemetry_ledger、quarantine_lane、link_counters、type_catalog。"""
+"""本地文件库。表：duty_ops、apdu_inbox、telemetry_ledger、quarantine_lane、link_counters、type_catalog、load_governor、load_events。"""
 
 from __future__ import annotations
 
@@ -88,9 +88,30 @@ CREATE TABLE IF NOT EXISTS type_catalog (
     direction TEXT NOT NULL,
     formal INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS load_governor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tripped INTEGER NOT NULL,
+    tripped_at TEXT NOT NULL DEFAULT '',
+    trip_batch TEXT NOT NULL DEFAULT '',
+    redline INTEGER NOT NULL,
+    offered_total INTEGER NOT NULL,
+    decoded_total INTEGER NOT NULL,
+    rejected_batches INTEGER NOT NULL,
+    dropped_frames INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS load_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event TEXT NOT NULL,
+    batch_no TEXT NOT NULL,
+    offered INTEGER NOT NULL,
+    window_decoded INTEGER NOT NULL,
+    redline INTEGER NOT NULL,
+    recorded_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_inbox_batch ON apdu_inbox(batch_no);
 CREATE INDEX IF NOT EXISTS idx_tel_bay ON telemetry_ledger(bay_code, common_addr);
 CREATE INDEX IF NOT EXISTS idx_quar_reason ON quarantine_lane(reason_code);
+CREATE INDEX IF NOT EXISTS idx_load_events ON load_events(event);
 """
 
 
@@ -108,6 +129,8 @@ class SqliteStore:
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         self._conn = conn
 
     def close(self) -> None:
@@ -233,6 +256,65 @@ class SqliteStore:
             (limit,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def load_governor_state(self) -> dict | None:
+        row = self.conn.execute("SELECT * FROM load_governor WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+    def save_governor_state(self, row: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO load_governor (
+                id, tripped, tripped_at, trip_batch, redline,
+                offered_total, decoded_total, rejected_batches, dropped_frames
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                tripped = excluded.tripped,
+                tripped_at = excluded.tripped_at,
+                trip_batch = excluded.trip_batch,
+                redline = excluded.redline,
+                offered_total = excluded.offered_total,
+                decoded_total = excluded.decoded_total,
+                rejected_batches = excluded.rejected_batches,
+                dropped_frames = excluded.dropped_frames
+            """,
+            (
+                row["tripped"],
+                row["tripped_at"],
+                row["trip_batch"],
+                row["redline"],
+                row["offered_total"],
+                row["decoded_total"],
+                row["rejected_batches"],
+                row["dropped_frames"],
+            ),
+        )
+
+    def insert_load_event(self, row: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO load_events (event, batch_no, offered, window_decoded, redline, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["event"],
+                row["batch_no"],
+                row["offered"],
+                row["window_decoded"],
+                row["redline"],
+                utc_stamp(),
+            ),
+        )
+
+    def list_load_events(self, limit: int = 50) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM load_events ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def count_telemetry(self) -> int:
+        return self._count("telemetry_ledger")
 
     def insert_inbox(self, batch_no: str, hex_body: str, note: str, frame_count: int, badge: str) -> int:
         cur = self.conn.execute(
